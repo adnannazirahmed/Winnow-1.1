@@ -7,7 +7,7 @@ from urllib.error import HTTPError, URLError
 from urllib.request import Request, urlopen
 
 
-def verified_user_id(token):
+def verified_identity(token):
     """Ask Supabase Auth to validate a bearer token; never trust client claims."""
     project_url = os.environ.get('SUPABASE_URL', '').rstrip('/')
     public_key = os.environ.get('SUPABASE_ANON_KEY', '')
@@ -25,6 +25,6 @@ def verified_user_id(token):
     except (HTTPError, URLError, TimeoutError, ValueError, OSError):
         return None
     try:
-        return str(uuid.UUID(user['id']))
+        return str(uuid.UUID(user['id'])), user.get('is_anonymous') is True
     except (KeyError, TypeError, ValueError, AttributeError):
         return None

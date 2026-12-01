@@ -238,12 +238,12 @@ return a complete, placeholder-free, fail-closed hardened_policy."""
                 del self._call_context.remaining
         return results
 
-    def get_remediation(self, vulnerability: Dict) -> Dict:
+    def get_remediation(self, vulnerability: Dict, *, repair=True) -> Dict:
         cached = self._cache_get(vulnerability)
         if cached is not None:
             return self._bind(cached, vulnerability)
         if self.client or (self.provider_client and self.provider_client.enabled):
-            result = self._get_ai_remediation(vulnerability)
+            result = self._get_ai_remediation(vulnerability, repair=repair)
         else:
             result = self._unavailable_remediation(
                 vulnerability, 'AI provider is not configured.'
@@ -291,7 +291,7 @@ return a complete, placeholder-free, fail-closed hardened_policy."""
     # AI path
     # ------------------------------------------------------------------
 
-    def _get_ai_remediation(self, vulnerability: Dict) -> Dict:
+    def _get_ai_remediation(self, vulnerability: Dict, *, repair=True) -> Dict:
         try:
             source_policy, source_inferred = self._source_policy(vulnerability)
             if not self._valid_policy_shape(source_policy):
@@ -317,7 +317,7 @@ return a complete, placeholder-free, fail-closed hardened_policy."""
                 self._parse_json_object(self._complete(prompt, 2600))
             )
             errors = self._candidate_errors(result, source_policy, vulnerability)
-            if errors:
+            if errors and repair:
                 repair_prompt = self.REPAIR_PROMPT_TEMPLATE.format(
                     errors='\n'.join(f'- {error}' for error in errors),
                     source_policy=json.dumps(source_policy, indent=2, default=str)[:12000],
@@ -330,7 +330,7 @@ return a complete, placeholder-free, fail-closed hardened_policy."""
             if errors:
                 if not isinstance(result, dict):
                     logger.error(
-                        'AI remediation contract failed after repair: %s',
+                        'AI remediation contract failed: %s',
                         '; '.join(errors),
                     )
                     return self._unavailable_remediation(
