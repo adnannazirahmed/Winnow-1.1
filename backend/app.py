@@ -7,7 +7,7 @@ import time
 import re
 import hashlib
 from pathlib import Path
-from functools import wraps
+from functools import lru_cache, wraps
 from urllib.parse import urlsplit
 from flask import Flask, request, jsonify, send_from_directory, g, Response, redirect, abort
 from dotenv import load_dotenv
@@ -27,7 +27,7 @@ from organization_intelligence import (
     build_organization_intelligence,
 )
 import settings
-from public_auth import verified_user_id
+from public_auth import verified_identity
 from supabase_history import SupabaseAnalysisStore
 
 load_dotenv(dotenv_path=settings.ENV_FILE)
@@ -182,9 +182,15 @@ def protect_local_data():
             if not authorization.startswith('Bearer '):
                 return jsonify({'error': 'Sign in to continue.'}), 401
             g.access_token = authorization[7:]
-            g.user_id = verified_user_id(g.access_token)
-            if not g.user_id:
+            identity = verified_identity(g.access_token)
+            if not identity:
                 return jsonify({'error': 'Your session has expired. Sign in again.'}), 401
+            g.user_id, guest = identity
+            guest_endpoint = request.endpoint in ('guest_demo', 'guest_remediation')
+            if guest and not guest_endpoint:
+                return jsonify({'error': 'Sign in with GitHub to use this feature.'}), 403
+            if guest_endpoint and not guest:
+                return jsonify({'error': 'Open the guest demo to use this feature.'}), 403
         return None
     if not _local_request():
         hostname = _request_hostname()
@@ -507,6 +513,55 @@ def generate_dummy():
     except Exception as exc:
         logger.error('Dummy generation error: %s', type(exc).__name__)
         return jsonify({'error': 'Internal server error'}), 500
+
+
+@lru_cache(maxsize=1)
+def _guest_demo_result():
+    iam_data = iam_ingest.config_to_iamdata(analyzer.generate_dummy_data(), 'terraform')
+    result = _run_pipeline(iam_data, source='demo', source_name='Sample IAM scenario', allow_ai=False)
+    result['remediations'] = []
+    result['risk_brief'] = None
+    result['visualization']['remediation_timeline']['items'] = []
+    return result
+
+
+def _guest_ai_remaining(claim=False):
+    try:
+        return _analysis_store().guest_ai_allowance(claim)
+    except Exception as exc:
+        logger.warning('Could not check guest AI allowance: %s', type(exc).__name__)
+        return None
+
+
+@app.get('/api/guest/demo')
+def guest_demo():
+    if not PUBLIC_MODE:
+        abort(404)
+    return jsonify({**_guest_demo_result(), 'ai_remaining': _guest_ai_remaining()})
+
+
+@app.post('/api/guest/remediate')
+def guest_remediation():
+    if not PUBLIC_MODE:
+        abort(404)
+    data = request.get_json(silent=True)
+    finding_id = data.get('finding_id') if isinstance(data, dict) else None
+    finding = next((item for item in _guest_demo_result()['vulnerabilities']
+                    if item['id'] == finding_id), None)
+    if finding is None:
+        return jsonify({'error': 'Select a finding from the guest demo.'}), 400
+
+    remaining = _guest_ai_remaining(claim=True)
+    if remaining is None:
+        return jsonify({'error': 'Guest AI is temporarily unavailable. Try again later.'}), 503
+    if remaining == -1:
+        return jsonify({'error': 'Guest AI is busy. Try again tomorrow.'}), 429
+    if remaining == -2:
+        return jsonify({'error': 'You’ve used all five guest AI requests.', 'ai_remaining': 0}), 429
+    return jsonify({
+        'remediation': remediator.get_remediation(finding, repair=False),
+        'ai_remaining': remaining,
+    })
 
 
 @app.route('/api/history', methods=['GET', 'DELETE'])

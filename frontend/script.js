@@ -35,6 +35,7 @@
      The hosted app must never show sample findings if its configuration fails. */
   var STATIC_PREVIEW = !window.WINNOW_PUBLIC_APP && window.location.protocol === 'file:';
   var STATIC_PREVIEW_MESSAGE = 'Static demo mode: no AWS, AI, or uploaded data is sent from this site.';
+  var GUEST = window.WINNOW_GUEST === true;
 
   var SEV_VAR = { CRITICAL: 'var(--n-crit)', HIGH: 'var(--n-high)', MEDIUM: 'var(--n-med)', LOW: 'var(--n-low)' };
   var SEV_ORDER = { CRITICAL: 0, HIGH: 1, MEDIUM: 2, LOW: 3 };
@@ -149,6 +150,7 @@
     orgType: 'ALL',
     orgSeverity: 'ALL',
     remediationLoads: {},
+    guestAiRemaining: null,
     briefCollapsed: localStorage.getItem('winnow-brief-collapsed') === '1'
   };
 
@@ -166,7 +168,9 @@
     ['settings', 'Settings', ['M12 15.5A3.5 3.5 0 1 0 12 8a3.5 3.5 0 0 0 0 7.5z', 'M19.4 15a1.7 1.7 0 0 0 .34 1.88l.06.06-2.42 2.42-.06-.06a1.7 1.7 0 0 0-1.88-.34 1.7 1.7 0 0 0-1.04 1.56V20.6h-3.4v-.08A1.7 1.7 0 0 0 9.96 19a1.7 1.7 0 0 0-1.88.34l-.06.06-2.42-2.42.06-.06A1.7 1.7 0 0 0 6 15.04 1.7 1.7 0 0 0 4.44 14H4.36v-3.4h.08A1.7 1.7 0 0 0 6 9.56a1.7 1.7 0 0 0-.34-1.88L5.6 7.62 8.02 5.2l.06.06A1.7 1.7 0 0 0 9.96 5.6 1.7 1.7 0 0 0 11 4.04v-.08h3.4v.08A1.7 1.7 0 0 0 15.44 5.6a1.7 1.7 0 0 0 1.88-.34l.06-.06 2.42 2.42-.06.06A1.7 1.7 0 0 0 19.4 9.56 1.7 1.7 0 0 0 20.96 10.6h.08V14h-.08A1.7 1.7 0 0 0 19.4 15z']]
   ];
   if (window.WINNOW_PUBLIC_APP) {
-    NAV = NAV.filter(function (item) { return item[0] !== 'settings'; });
+    NAV = NAV.filter(function (item) {
+      return item[0] !== 'settings' && !(GUEST && item[0] === 'history');
+    });
   }
   var TITLES = { overview: 'Posture overview', graph: 'Attack graph', findings: 'Findings', remediation: 'Policy workbench', visualizer: 'Path explorer', organization: 'Organization intelligence', charts: 'Charts', history: 'Scan history', settings: 'Settings' };
 
@@ -403,6 +407,10 @@
     if (state.briefCollapsed) return;
 
     var host = $('brief-content');
+    if (GUEST) {
+      host.innerHTML = '<div class="brief-loading"><strong>Try AI in the policy workbench</strong><span>Select a sample finding and request an AI assessment.</span></div>';
+      return;
+    }
     if (state.analysisStatus === 'idle' || state.analysisStatus === 'restoring') {
       host.innerHTML = state.analysisStatus === 'restoring'
         ? '<div class="brief-loading"><strong>Opening saved analysis…</strong><span>The selected scan’s brief will appear when it loads.</span></div>'
@@ -841,7 +849,7 @@
     var needsDeployablePolicy = !real || real.source !== 'ai' ||
       !(real.validation && real.validation.export_ready);
 
-    if (needsDeployablePolicy && !loadState && !STATIC_PREVIEW) {
+    if (needsDeployablePolicy && !loadState && !STATIC_PREVIEW && !GUEST) {
       requestFindingRemediation(f);
       return;
     }
@@ -860,9 +868,10 @@
     }
 
     if (!real || real.source !== 'ai') {
-      var unavailableReason = real && real.error
-        ? real.error
-        : 'AI did not return a valid remediation. No rule-based substitute was generated.';
+      var unavailableReason = GUEST && !loadState
+        ? 'Generate a proposed policy change for this sample finding.'
+        : real && real.error
+          ? real.error : 'AI did not return a valid remediation. No rule-based substitute was generated.';
       var unavailableOriginal = real && real.original_policy
         ? real.original_policy
         : (f.policy_document && f.policy_document.statement
@@ -871,11 +880,15 @@
       $('rem-header').innerHTML =
         '<div class="row"><div style="flex:1;min-width:220px">' +
         '<div class="title">' + esc(f.title) + '</div>' +
-        '<div class="facts"><span>' + esc(f.id) + '</span><span>' + esc(f.resource) + '</span><span style="color:' + SEV_VAR[f.severity] + '">' + esc(f.severity) + '</span><span>AI unavailable</span></div>' +
+        '<div class="facts"><span>' + esc(f.id) + '</span><span>' + esc(f.resource) + '</span><span style="color:' + SEV_VAR[f.severity] + '">' + esc(f.severity) + '</span>' +
+        (GUEST && !loadState ? '' : '<span>AI unavailable</span>') + '</div>' +
         '</div></div><div class="rem-summary">' + esc(unavailableReason) + '</div>';
       $('rem-actions').innerHTML = '<div class="panel"><div class="panel-body" style="color:var(--n-mute)">' +
-        'No AI-generated remediation actions are available for this finding.' +
-        (!STATIC_PREVIEW ? '<button class="btn btn-sm" data-remediation-retry="' + esc(f.id) + '">Retry AI assessment</button>' : '') +
+        (GUEST && state.guestAiRemaining === 0 ? 'Guest AI limit reached.' :
+          'No AI-generated remediation actions are available for this finding.') +
+        (!STATIC_PREVIEW && !(GUEST && state.guestAiRemaining === 0)
+          ? '<button class="btn btn-sm" data-remediation-retry="' + esc(f.id) + '">' +
+            (GUEST && !loadState ? 'Generate AI assessment' : 'Retry AI assessment') + '</button>' : '') +
         '</div></div>';
       state.currentPolicy = {
         original: unavailableOriginal,
@@ -943,11 +956,14 @@
   }
 
   function requestFindingRemediation(finding) {
-    if (!finding || STATIC_PREVIEW) return;
+    if (!finding || STATIC_PREVIEW || (GUEST && state.guestAiRemaining === 0)) return;
     var id = finding.id;
+    if (state.remediationLoads[id] && state.remediationLoads[id].status === 'loading') return;
     state.remediationLoads[id] = { status: 'loading', error: '' };
     renderRemediation();
-    postJSON('/api/remediate', {
+    var request = GUEST
+      ? postJSON('/api/guest/remediate', { finding_id: id })
+      : postJSON('/api/remediate', {
       history_id: state.currentScanId,
       finding: {
         id: finding.id,
@@ -964,7 +980,9 @@
         remediation_hint: finding.remediation_hint || '',
         detection_source: finding.detection_source || 'rule'
       }
-    }).then(function (payload) {
+    });
+    request.then(function (payload) {
+      if (GUEST) updateGuestAiRemaining(payload.ai_remaining);
       var remediation = payload.remediation || {};
       state.data.remediations[id] = remediation;
       state.remediationLoads[id] = {
@@ -973,6 +991,7 @@
       };
       if (state.selId === id) renderRemediation();
     }).catch(function (error) {
+      if (GUEST) updateGuestAiRemaining(error.aiRemaining);
       state.remediationLoads[id] = { status: 'error', error: error.message || 'AI assessment failed.' };
       state.data.remediations[id] = {
         vulnerability_id: id, source: 'unavailable', actions: [], hardened_policy: {},
@@ -1355,7 +1374,7 @@
   /* ---------------- navigation ---------------- */
 
   function goTo(view) {
-    if (window.WINNOW_PUBLIC_APP && view === 'settings') view = 'overview';
+    if ((window.WINNOW_PUBLIC_APP && view === 'settings') || (GUEST && view === 'history')) view = 'overview';
     if (state.view === 'overview' && view !== 'overview' && hero) { hero.dispose(); hero = null; }
     if (state.view === 'graph' && view !== 'graph' && graph) { graph.dispose(); graph = null; }
     state.view = view;
@@ -1426,7 +1445,7 @@
     state.selectedPath = null;
     state.selectedEvidence = 0;
     state.analysisError = '';
-    localStorage.removeItem('winnow-last-scan-id');
+    if (!GUEST) localStorage.removeItem('winnow-last-scan-id');
     try { history.replaceState(null, '', '#' + state.view); } catch (e) {}
   }
 
@@ -1499,9 +1518,38 @@
       body: body === undefined ? undefined : JSON.stringify(body)
     }).then(function (r) {
       return r.json().catch(function () { return {}; }).then(function (j) {
-        if (!r.ok || j.error) { var e = new Error(j.error || ('http ' + r.status)); e.handled = true; throw e; }
+        if (!r.ok || j.error) {
+          var e = new Error(j.error || ('http ' + r.status));
+          e.handled = true;
+          e.aiRemaining = j.ai_remaining;
+          throw e;
+        }
         return j;
       });
+    });
+  }
+
+  function updateGuestAiRemaining(remaining) {
+    if (!Number.isInteger(remaining) || remaining < 0 || remaining > 5) return;
+    state.guestAiRemaining = state.guestAiRemaining === null ? remaining
+      : Math.min(state.guestAiRemaining, remaining);
+    var count = state.guestAiRemaining;
+    $('guest-ai-status').textContent = count === 0 ? 'AI limit reached'
+      : count + ' AI ' + (count === 1 ? 'request' : 'requests') + ' remaining';
+  }
+
+  function loadGuestDemo() {
+    $('guest-retry').hidden = true;
+    $('guest-ai-status').textContent = 'Loading sample workspace…';
+    var requestId = beginAnalysis('Loading guest demo…');
+    requestJSON('/api/guest/demo', 'GET').then(function (payload) {
+      $('guest-ai-status').textContent = 'AI requests are limited to five per guest.';
+      updateGuestAiRemaining(payload.ai_remaining);
+      applyResult(payload, requestId);
+    }).catch(function (error) {
+      $('guest-ai-status').textContent = error.message || 'Guest demo is temporarily unavailable.';
+      $('guest-retry').hidden = false;
+      failAnalysis($('guest-ai-status').textContent, 'demo', 'Sample IAM scenario', requestId);
     });
   }
 
@@ -1854,6 +1902,7 @@
     if (e.target.closest('#palette-open')) { openPalette(); return; }
     if (e.target.id === 'palette-backdrop') { closePalette(); return; }
     if (e.target.closest('#theme-toggle')) { state.theme = state.theme === 'dark' ? 'light' : 'dark'; applyTheme(); return; }
+    if (e.target.closest('#guest-retry')) { loadGuestDemo(); return; }
     if (e.target.closest('#reanalyze') || e.target.closest('[data-load-demo]')) { analyze(); return; }
     if (e.target.closest('#scan-aws') || e.target.closest('[data-scan-aws]')) { scanAccount(); return; }
     if (e.target.closest('#scan-organization')) { scanOrganization(); return; }
@@ -1932,6 +1981,10 @@
   var requestedScanId = initialParams.get('scan');
   goTo(initialView in TITLES ? initialView : 'overview');
   window.scrollTo(0, 0);
+  if (GUEST) {
+    loadGuestDemo();
+    return;
+  }
   loadSettings();
   loadOrganization();
   if (!STATIC_PREVIEW) {

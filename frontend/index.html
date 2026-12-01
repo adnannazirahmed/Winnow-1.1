@@ -68,6 +68,13 @@
       <button class="btn btn-primary" id="reanalyze">Load Demo</button>
     </header>
 
+    <div class="guest-banner" id="guest-banner" hidden>
+      <div><strong>Guest demo</strong> <span id="guest-ai-status" role="status">Loading sample workspace…</span></div>
+      <div>
+        <button class="btn" type="button" id="guest-retry" hidden>Retry loading demo</button>
+        <a class="btn" href="../signup.html">Sign in to analyze your own files</a>
+      </div>
+    </div>
     <div class="analysis-context" id="analysis-context" role="status" aria-live="polite"></div>
 
     <div class="view-wrap">

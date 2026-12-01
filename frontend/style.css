@@ -275,6 +275,20 @@ body.hosted #scan-organization { display: none !important; }
 
 /* ---------- analysis source + trustworthy result states ---------- */
 
+.guest-banner:not([hidden]) {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: center;
+  justify-content: space-between;
+  gap: 8px 16px;
+  padding: 10px 16px;
+  border-bottom: 1px solid var(--n-line);
+  color: var(--n-ink-2);
+  font-size: 12px;
+}
+.guest-banner strong { color: var(--n-ink); margin-inline-end: 8px; }
+body.guest .source-panel { display: none; }
+
 .analysis-context {
   display: flex; align-items: center; gap: 8px; flex-wrap: wrap;
   min-height: 38px; padding: 8px 26px;
