@@ -12,9 +12,9 @@ For shared DeepSeek AI, set `AI_PROVIDER=deepseek`, `AI_MODEL=deepseek-chat`, `D
 
 The Supabase key committed in `supabase-config.js` is publishable. Never put a secret or service-role key in the site or its GitHub Actions build.
 
-## Guest demo
+## Guest file scans
 
-Apply `202611120004_guest_demo.sql` and deploy the guest API before enabling anonymous sign-ins in Supabase Auth. The sign-in page opens a sample workspace backed by a separate anonymous session. A guest can make five AI assessment requests for bundled findings over the life of that session. Guest requests use up to 10 of the existing shared 25-request daily budget. GitHub sign-in is required for uploads and saved scans.
+Apply `202611120004_guest_demo.sql` and `202611120005_guest_file_scans.sql` and deploy the guest API before publishing the guest workspace. Guests start with an empty workspace and can analyze uploaded or pasted IAM or Terraform files five times per UTC day. Scans run the graph and rule engines without saving scan history. Guests can explicitly request five AI assessments on their findings over the life of an anonymous session. Guest AI requests use up to 10 of the existing shared 25-request daily budget. Sign in with GitHub to save scans.
 
 ## Launch work still required
 

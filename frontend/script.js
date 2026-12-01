@@ -151,6 +151,7 @@
     orgSeverity: 'ALL',
     remediationLoads: {},
     guestAiRemaining: null,
+    guestScanInput: null,
     briefCollapsed: localStorage.getItem('winnow-brief-collapsed') === '1'
   };
 
@@ -408,7 +409,7 @@
 
     var host = $('brief-content');
     if (GUEST) {
-      host.innerHTML = '<div class="brief-loading"><strong>Try AI in the policy workbench</strong><span>Select a sample finding and request an AI assessment.</span></div>';
+      host.innerHTML = '<div class="brief-loading"><strong>AI policy assessments</strong><span>After your scan, select a finding in the policy workbench to request an assessment.</span></div>';
       return;
     }
     if (state.analysisStatus === 'idle' || state.analysisStatus === 'restoring') {
@@ -869,7 +870,7 @@
 
     if (!real || real.source !== 'ai') {
       var unavailableReason = GUEST && !loadState
-        ? 'Generate a proposed policy change for this sample finding.'
+        ? 'Generate a proposed policy change for this finding.'
         : real && real.error
           ? real.error : 'AI did not return a valid remediation. No rule-based substitute was generated.';
       var unavailableOriginal = real && real.original_policy
@@ -884,7 +885,8 @@
         (GUEST && !loadState ? '' : '<span>AI unavailable</span>') + '</div>' +
         '</div></div><div class="rem-summary">' + esc(unavailableReason) + '</div>';
       $('rem-actions').innerHTML = '<div class="panel"><div class="panel-body" style="color:var(--n-mute)">' +
-        (GUEST && state.guestAiRemaining === 0 ? 'Guest AI limit reached.' :
+        (GUEST && state.guestAiRemaining === 0 ? 'Guest AI limit reached.' : GUEST && !loadState ?
+          'An AI request sends the selected policy evidence to the AI provider.' :
           'No AI-generated remediation actions are available for this finding.') +
         (!STATIC_PREVIEW && !(GUEST && state.guestAiRemaining === 0)
           ? '<button class="btn btn-sm" data-remediation-retry="' + esc(f.id) + '">' +
@@ -956,13 +958,14 @@
   }
 
   function requestFindingRemediation(finding) {
-    if (!finding || STATIC_PREVIEW || (GUEST && state.guestAiRemaining === 0)) return;
+    if (!finding || STATIC_PREVIEW || (GUEST && (!state.guestScanInput || state.guestAiRemaining === 0))) return;
     var id = finding.id;
+    var requestId = state.requestSerial;
     if (state.remediationLoads[id] && state.remediationLoads[id].status === 'loading') return;
     state.remediationLoads[id] = { status: 'loading', error: '' };
     renderRemediation();
     var request = GUEST
-      ? postJSON('/api/guest/remediate', { finding_id: id })
+      ? postJSON('/api/guest/remediate', { finding_id: id, iam_config: state.guestScanInput })
       : postJSON('/api/remediate', {
       history_id: state.currentScanId,
       finding: {
@@ -983,6 +986,7 @@
     });
     request.then(function (payload) {
       if (GUEST) updateGuestAiRemaining(payload.ai_remaining);
+      if (requestId !== state.requestSerial) return;
       var remediation = payload.remediation || {};
       state.data.remediations[id] = remediation;
       state.remediationLoads[id] = {
@@ -992,6 +996,7 @@
       if (state.selId === id) renderRemediation();
     }).catch(function (error) {
       if (GUEST) updateGuestAiRemaining(error.aiRemaining);
+      if (requestId !== state.requestSerial) return;
       state.remediationLoads[id] = { status: 'error', error: error.message || 'AI assessment failed.' };
       state.data.remediations[id] = {
         vulnerability_id: id, source: 'unavailable', actions: [], hardened_policy: {},
@@ -1442,6 +1447,7 @@
     state.scanTime = null;
     state.selId = null;
     state.remediationLoads = {};
+    state.guestScanInput = null;
     state.selectedPath = null;
     state.selectedEvidence = 0;
     state.analysisError = '';
@@ -1534,23 +1540,14 @@
     state.guestAiRemaining = state.guestAiRemaining === null ? remaining
       : Math.min(state.guestAiRemaining, remaining);
     var count = state.guestAiRemaining;
-    $('guest-ai-status').textContent = count === 0 ? 'AI limit reached'
-      : count + ' AI ' + (count === 1 ? 'request' : 'requests') + ' remaining';
+    $('guest-ai-status').textContent = count === 0 ? '· AI limit reached'
+      : '· ' + count + ' AI ' + (count === 1 ? 'assessment' : 'assessments') + ' remaining';
   }
 
-  function loadGuestDemo() {
-    $('guest-retry').hidden = true;
-    $('guest-ai-status').textContent = 'Loading sample workspace…';
-    var requestId = beginAnalysis('Loading guest demo…');
-    requestJSON('/api/guest/demo', 'GET').then(function (payload) {
-      $('guest-ai-status').textContent = 'AI requests are limited to five per guest.';
+  function loadGuestAllowance() {
+    requestJSON('/api/guest/status', 'GET').then(function (payload) {
       updateGuestAiRemaining(payload.ai_remaining);
-      applyResult(payload, requestId);
-    }).catch(function (error) {
-      $('guest-ai-status').textContent = error.message || 'Guest demo is temporarily unavailable.';
-      $('guest-retry').hidden = false;
-      failAnalysis($('guest-ai-status').textContent, 'demo', 'Sample IAM scenario', requestId);
-    });
+    }).catch(function () { /* A scan can retry the connection and refresh the count. */ });
   }
 
   /* Load the built-in demo: ask the backend for the config, then analyze it —
@@ -1806,6 +1803,7 @@
   }
 
   function analyzeUpload() {
+    if (state.analysisStatus === 'loading') return;
     if (STATIC_PREVIEW) {
       state.analysisError = STATIC_PREVIEW_MESSAGE;
       renderSourcePanel();
@@ -1820,9 +1818,20 @@
     state.sourceTab = 'upload';
     var name = state.uploadedFileName || (/^[{\[]/.test(text) ? 'Pasted JSON' : 'Pasted Terraform');
     var requestId = beginAnalysis('Analyzing ' + name + '…');
+    if (GUEST) setButtonBusy('analyze-upload', true, 'Analyzing…', 'Analyze input');
     postJSON(API, { iam_config: text, config_type: 'auto', source: 'upload', source_name: name })
-      .then(function (payload) { applyResult(payload, requestId); })
-      .catch(function (error) { failAnalysis(error.message || 'Analysis failed', 'upload', name, requestId); });
+      .then(function (payload) {
+        if (requestId !== state.requestSerial) return;
+        if (GUEST) {
+          updateGuestAiRemaining(payload.ai_remaining);
+          state.guestScanInput = text;
+        }
+        applyResult(payload, requestId);
+      })
+      .catch(function (error) { failAnalysis(error.message || 'Analysis failed', 'upload', name, requestId); })
+      .finally(function () {
+        if (GUEST) setButtonBusy('analyze-upload', false, 'Analyzing…', 'Analyze input');
+      });
   }
 
   /* ---------------- events ---------------- */
@@ -1902,7 +1911,6 @@
     if (e.target.closest('#palette-open')) { openPalette(); return; }
     if (e.target.id === 'palette-backdrop') { closePalette(); return; }
     if (e.target.closest('#theme-toggle')) { state.theme = state.theme === 'dark' ? 'light' : 'dark'; applyTheme(); return; }
-    if (e.target.closest('#guest-retry')) { loadGuestDemo(); return; }
     if (e.target.closest('#reanalyze') || e.target.closest('[data-load-demo]')) { analyze(); return; }
     if (e.target.closest('#scan-aws') || e.target.closest('[data-scan-aws]')) { scanAccount(); return; }
     if (e.target.closest('#scan-organization')) { scanOrganization(); return; }
@@ -1982,7 +1990,7 @@
   goTo(initialView in TITLES ? initialView : 'overview');
   window.scrollTo(0, 0);
   if (GUEST) {
-    loadGuestDemo();
+    loadGuestAllowance();
     return;
   }
   loadSettings();

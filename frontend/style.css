@@ -287,7 +287,6 @@ body.hosted #scan-organization { display: none !important; }
   font-size: 12px;
 }
 .guest-banner strong { color: var(--n-ink); margin-inline-end: 8px; }
-body.guest .source-panel { display: none; }
 
 .analysis-context {
   display: flex; align-items: center; gap: 8px; flex-wrap: wrap;

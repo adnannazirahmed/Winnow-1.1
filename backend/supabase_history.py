@@ -42,8 +42,9 @@ class SupabaseAnalysisStore:
         with urlopen(Request(url, data=data, headers=headers, method='POST'), timeout=5) as response:
             return json.load(response) is True
 
-    def claim_scan_allowance(self):
-        url = os.environ['SUPABASE_URL'].rstrip('/') + '/rest/v1/rpc/claim_scan_allowance'
+    def claim_scan_allowance(self, *, guest=False):
+        function = 'claim_guest_scan_allowance' if guest else 'claim_scan_allowance'
+        url = os.environ['SUPABASE_URL'].rstrip('/') + '/rest/v1/rpc/' + function
         headers = {'apikey': self.public_key, 'Authorization': 'Bearer ' + self.access_token,
                    'Content-Type': 'application/json'}
         with urlopen(Request(url, data=b'{}', headers=headers, method='POST'), timeout=5) as response:

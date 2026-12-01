@@ -11,7 +11,6 @@
   document.body.classList.add('hosted');
   if (guest) {
     window.WINNOW_GUEST = true;
-    document.body.classList.add('guest');
     document.getElementById('guest-banner').hidden = false;
   }
   var originalFetch = window.fetch.bind(window);
@@ -50,7 +49,7 @@
       return getSession().then(function (session) {
         if (session && session.user && session.user.is_anonymous === true) return session;
         guestSession = null;
-        throw new Error('Your guest session ended. Reload the demo to continue.');
+        throw new Error('Your guest session ended. Reload the workspace to continue.');
       });
     });
   }
@@ -59,7 +58,7 @@
   window.fetch = function (input, options) {
     var url = typeof input === 'string' ? input : input.url;
     if (!/^\/api\//.test(url)) return originalFetch(input, options);
-    if (guest && url !== '/api/guest/demo' && url !== '/api/guest/remediate') {
+    if (guest && url !== '/api/analyze' && url !== '/api/guest/status' && url !== '/api/guest/remediate') {
       return Promise.reject(new Error('Sign in with GitHub to use this feature.'));
     }
     return (guest ? getGuestSession() : getSession()).then(function (session) {

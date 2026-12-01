@@ -7,7 +7,7 @@ import time
 import re
 import hashlib
 from pathlib import Path
-from functools import lru_cache, wraps
+from functools import wraps
 from urllib.parse import urlsplit
 from flask import Flask, request, jsonify, send_from_directory, g, Response, redirect, abort
 from dotenv import load_dotenv
@@ -93,7 +93,7 @@ def scan_limited(handler):
         if not PUBLIC_MODE:
             return handler(*args, **kwargs)
         try:
-            allowed = _analysis_store().claim_scan_allowance()
+            allowed = _analysis_store().claim_scan_allowance(guest=g.get('guest', False))
         except Exception as exc:
             logger.warning('Could not reserve scan allowance: %s', type(exc).__name__)
             return jsonify({'error': 'Scan allowance is temporarily unavailable. Try again later.'}), 503
@@ -185,12 +185,12 @@ def protect_local_data():
             identity = verified_identity(g.access_token)
             if not identity:
                 return jsonify({'error': 'Your session has expired. Sign in again.'}), 401
-            g.user_id, guest = identity
-            guest_endpoint = request.endpoint in ('guest_demo', 'guest_remediation')
-            if guest and not guest_endpoint:
+            g.user_id, g.guest = identity
+            guest_endpoint = request.endpoint in ('guest_status', 'guest_remediation')
+            if g.guest and not guest_endpoint and request.endpoint != 'analyze':
                 return jsonify({'error': 'Sign in with GitHub to use this feature.'}), 403
-            if guest_endpoint and not guest:
-                return jsonify({'error': 'Open the guest demo to use this feature.'}), 403
+            if guest_endpoint and not g.guest:
+                return jsonify({'error': 'Open the guest workspace to use this feature.'}), 403
         return None
     if not _local_request():
         hostname = _request_hostname()
@@ -294,9 +294,7 @@ def _merge_findings(graph_findings, rule_findings):
     return merged
 
 
-def _run_pipeline(iam_data, source='static', source_name=None, allow_ai=True):
-    """IAMData -> permission graph -> merged findings -> AI pass -> remediation ->
-    visualization. Returns the JSON body shared by /api/analyze and /api/scan-account."""
+def _detect_findings(iam_data, source, allow_ai):
     graph_output = iam_graph.process_iam_data(iam_data)
     graph_output.metadata.source = source
     graph_output.metadata.account_id = iam_data.account_id
@@ -322,9 +320,18 @@ def _run_pipeline(iam_data, source='static', source_name=None, allow_ai=True):
     for i, vuln in enumerate(vulnerabilities, start=1):
         vuln['id'] = f"VULN-{i:04d}"
         vuln['account_id'] = iam_data.account_id
+    return graph_output, vulnerabilities
 
-    remediations = (remediator.batch_remediate(vulnerabilities) if allow_ai
-                    else remediator.batch_remediate(vulnerabilities, allow_ai=False))
+
+def _run_pipeline(iam_data, source='static', source_name=None, allow_ai=True, guest=False):
+    """Build findings, remediation, and visualizations for the submitted IAM data."""
+    graph_output, vulnerabilities = _detect_findings(iam_data, source, allow_ai)
+    if guest:
+        remediations = remediator.batch_remediate(vulnerabilities, allow_ai=False, use_cache=False)
+    elif allow_ai:
+        remediations = remediator.batch_remediate(vulnerabilities)
+    else:
+        remediations = remediator.batch_remediate(vulnerabilities, allow_ai=False)
     remediation_results = [
         {'vulnerability': vuln, 'remediation': remediation}
         for vuln, remediation in zip(vulnerabilities, remediations)
@@ -355,7 +362,9 @@ def _run_pipeline(iam_data, source='static', source_name=None, allow_ai=True):
         'coverage': iam_data.coverage.model_dump(mode='json'),
         'ai_status': 'enabled' if ai_detector.enabled and allow_ai else 'disabled',
     }
-    if allow_ai:
+    if guest:
+        risk_brief = None
+    elif allow_ai:
         risk_brief = risk_brief_generator.generate(
             summary, vulnerabilities, remediation_results, visualization_data)
     else:
@@ -449,14 +458,19 @@ def analyze():
         if not isinstance(data, dict) or 'iam_config' not in data:
             return jsonify({'error': 'Missing iam_config in request'}), 400
 
+        guest = g.get('guest', False)
         iam_config = data['iam_config']
-        config_type = data.get('config_type', 'terraform')
-        source = data.get('source', 'upload')
+        config_type = 'auto' if guest else data.get('config_type', 'terraform')
+        source = 'upload' if guest else data.get('source', 'upload')
         if source not in ('upload', 'demo', 'static'):
             source = 'upload'
         source_name = str(data.get('source_name') or '')[:160] or None
 
         iam_data = iam_ingest.config_to_iamdata(iam_config, config_type)
+        if guest:
+            result = _run_pipeline(iam_data, source=source, source_name=source_name, allow_ai=False, guest=True)
+            result['ai_remaining'] = _guest_ai_remaining()
+            return jsonify(result)
         ai_available = ai_detector.enabled or risk_brief_generator.enabled
         result = _run_pipeline(
             iam_data, source=source, source_name=source_name,
@@ -515,16 +529,6 @@ def generate_dummy():
         return jsonify({'error': 'Internal server error'}), 500
 
 
-@lru_cache(maxsize=1)
-def _guest_demo_result():
-    iam_data = iam_ingest.config_to_iamdata(analyzer.generate_dummy_data(), 'terraform')
-    result = _run_pipeline(iam_data, source='demo', source_name='Sample IAM scenario', allow_ai=False)
-    result['remediations'] = []
-    result['risk_brief'] = None
-    result['visualization']['remediation_timeline']['items'] = []
-    return result
-
-
 def _guest_ai_remaining(claim=False):
     try:
         return _analysis_store().guest_ai_allowance(claim)
@@ -534,10 +538,11 @@ def _guest_ai_remaining(claim=False):
 
 
 @app.get('/api/guest/demo')
-def guest_demo():
+@app.get('/api/guest/status')
+def guest_status():
     if not PUBLIC_MODE:
         abort(404)
-    return jsonify({**_guest_demo_result(), 'ai_remaining': _guest_ai_remaining()})
+    return jsonify({'ai_remaining': _guest_ai_remaining()})
 
 
 @app.post('/api/guest/remediate')
@@ -546,10 +551,15 @@ def guest_remediation():
         abort(404)
     data = request.get_json(silent=True)
     finding_id = data.get('finding_id') if isinstance(data, dict) else None
-    finding = next((item for item in _guest_demo_result()['vulnerabilities']
-                    if item['id'] == finding_id), None)
-    if finding is None:
-        return jsonify({'error': 'Select a finding from the guest demo.'}), 400
+    if not isinstance(finding_id, str) or not re.fullmatch(r'VULN-[0-9]{4,12}', finding_id) or 'iam_config' not in data:
+        return jsonify({'error': 'Submit your scanned file and select one of its findings.'}), 400
+    try:
+        iam_data = iam_ingest.config_to_iamdata(data['iam_config'], 'auto')
+    except ValueError as exc:
+        return jsonify({'error': _safe_input_error(exc)}), 400
+    except Exception as exc:
+        logger.warning('Could not import guest policy: %s', type(exc).__name__)
+        return jsonify({'error': 'Could not read the submitted IAM or Terraform input.'}), 400
 
     remaining = _guest_ai_remaining(claim=True)
     if remaining is None:
@@ -558,8 +568,17 @@ def guest_remediation():
         return jsonify({'error': 'Guest AI is busy. Try again tomorrow.'}), 429
     if remaining == -2:
         return jsonify({'error': 'You’ve used all five guest AI requests.', 'ai_remaining': 0}), 429
+    try:
+        _, findings = _detect_findings(iam_data, 'upload', allow_ai=False)
+        finding = next((item for item in findings if item['id'] == finding_id), None)
+        if finding is None:
+            return jsonify({'error': 'Select a finding from the current scan.', 'ai_remaining': remaining}), 400
+        remediation = remediator.get_remediation(finding, repair=False, use_cache=False)
+    except Exception as exc:
+        logger.error('Guest assessment failed: %s', type(exc).__name__)
+        return jsonify({'error': 'AI assessment could not be completed.', 'ai_remaining': remaining}), 500
     return jsonify({
-        'remediation': remediator.get_remediation(finding, repair=False),
+        'remediation': remediation,
         'ai_remaining': remaining,
     })
 
