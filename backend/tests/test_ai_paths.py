@@ -82,6 +82,12 @@ class TestRemediatorAIPath(unittest.TestCase):
         self.assertEqual(result['actions'], [])
         self.assertEqual(result['validation']['status'], 'no_proposal')
 
+    def test_guest_remediation_never_makes_a_second_model_call(self):
+        rem = self._remediator(['I cannot help with that.', GOOD_REMEDIATION])
+        result = rem.get_remediation(self.vulns[0], repair=False)
+        self.assertEqual(result['source'], 'unavailable')
+        self.assertEqual(rem.client.messages.calls, 1)
+
     def test_api_exception_is_explicitly_unavailable(self):
         rem = self._remediator([RuntimeError('rate limited')])
         result = rem.get_remediation(self.vulns[0])

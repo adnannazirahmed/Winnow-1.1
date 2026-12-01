@@ -49,6 +49,15 @@ class SupabaseAnalysisStore:
         with urlopen(Request(url, data=b'{}', headers=headers, method='POST'), timeout=5) as response:
             return json.load(response) is True
 
+    def guest_ai_allowance(self, claim):
+        url = os.environ['SUPABASE_URL'].rstrip('/') + '/rest/v1/rpc/guest_ai_allowance'
+        headers = {'apikey': self.public_key, 'Authorization': 'Bearer ' + self.access_token,
+                   'Content-Type': 'application/json'}
+        data = json.dumps({'claim_use': claim}).encode('utf-8')
+        with urlopen(Request(url, data=data, headers=headers, method='POST'), timeout=5) as response:
+            value = json.load(response)
+        return value if type(value) is int and -2 <= value <= (4 if claim else 5) else None
+
     @staticmethod
     def _metadata(row):
         return {key: row.get(key) for key in (

@@ -16,14 +16,16 @@ from io import BytesIO
 
 USER_A = 'aaaaaaaa-aaaa-4aaa-8aaa-aaaaaaaaaaaa'
 USER_B = 'bbbbbbbb-bbbb-4bbb-8bbb-bbbbbbbbbbbb'
+GUEST = 'cccccccc-cccc-4ccc-8ccc-cccccccccccc'
 
 
 class PublicModeTests(unittest.TestCase):
     def setUp(self):
         self.directory = tempfile.TemporaryDirectory(dir=Path(__file__).parent)
         self.mode = mock.patch.object(app_module, 'PUBLIC_MODE', True)
-        self.verifier = mock.patch.object(app_module, 'verified_user_id',
-                                          side_effect=lambda token: {'a': USER_A, 'b': USER_B}.get(token))
+        self.verifier = mock.patch.object(app_module, 'verified_identity', side_effect=lambda token: {
+            'a': (USER_A, False), 'b': (USER_B, False), 'guest': (GUEST, True)
+        }.get(token))
         self.env = mock.patch.dict(os.environ, {'WINNOW_DATA_ROOT': self.directory.name,
                                                 'SUPABASE_URL': 'https://example.supabase.co',
                                                 'SUPABASE_ANON_KEY': 'publishable',
@@ -90,6 +92,51 @@ class PublicModeTests(unittest.TestCase):
                                    side_effect=OSError('offline')):
                 self.assertFalse(app_module._claim_public_ai())
 
+    def test_guest_can_only_access_sample_endpoints(self):
+        guest = {'Authorization': 'Bearer guest'}
+        for path in ('/api/history', '/api/history/1', '/api/analyze', '/api/remediate'):
+            self.assertEqual(self.client.post(path, headers=guest).status_code, 403)
+        self.assertEqual(self.client.get('/api/guest/demo', headers={'Authorization': 'Bearer a'}).status_code, 403)
+        self.assertEqual(self.client.get('/api/guest/demo').status_code, 401)
+        with mock.patch.object(SupabaseAnalysisStore, 'guest_ai_allowance', return_value=5) as allowance:
+            response = self.client.get('/api/guest/demo', headers=guest)
+        self.assertEqual(response.status_code, 200)
+        self.assertEqual(response.json['ai_remaining'], 5)
+        self.assertEqual(response.json['summary']['source'], 'demo')
+        self.assertGreater(response.json['summary']['escalation_paths'], 0)
+        self.assertEqual(response.json['remediations'], [])
+        self.assertNotIn('history', response.json)
+        allowance.assert_called_once_with(False)
+
+    def test_guest_only_spends_allowance_on_bundled_findings(self):
+        headers = {'Authorization': 'Bearer guest'}
+        demo = app_module._guest_demo_result()
+        finding = demo['vulnerabilities'][0]
+        with mock.patch.object(SupabaseAnalysisStore, 'guest_ai_allowance', side_effect=[4, 3, 2, 1, 0, -2]) as allowance, \
+             mock.patch.object(app_module.remediator, 'get_remediation', return_value={'source': 'ai'}) as remediate:
+            invalid = self.client.post('/api/guest/remediate', headers=headers, json={'finding_id': 'invalid'})
+            self.assertEqual(invalid.status_code, 400)
+            allowance.assert_not_called()
+            for remaining in range(4, -1, -1):
+                response = self.client.post('/api/guest/remediate', headers=headers, json={
+                    'finding_id': finding['id'], 'finding': {'title': 'Client-controlled title'}
+                })
+                self.assertEqual(response.status_code, 200)
+                self.assertEqual(response.json['ai_remaining'], remaining)
+            spent = self.client.post('/api/guest/remediate', headers=headers, json={'finding_id': finding['id']})
+            self.assertEqual(spent.status_code, 429)
+            self.assertEqual(spent.json['ai_remaining'], 0)
+            self.assertEqual(remediate.call_args_list, [mock.call(finding, repair=False)] * 5)
+
+    def test_guest_ai_fails_closed_when_supabase_is_unavailable(self):
+        finding = app_module._guest_demo_result()['vulnerabilities'][0]
+        with mock.patch.object(SupabaseAnalysisStore, 'guest_ai_allowance', side_effect=OSError), \
+             mock.patch.object(app_module.remediator, 'get_remediation') as remediate:
+            response = self.client.post('/api/guest/remediate', headers={'Authorization': 'Bearer guest'},
+                                       json={'finding_id': finding['id']})
+            self.assertEqual(response.status_code, 503)
+            remediate.assert_not_called()
+
 
 class TokenVerificationTests(unittest.TestCase):
     def test_validated_id_comes_from_auth_response(self):
@@ -97,16 +144,23 @@ class TokenVerificationTests(unittest.TestCase):
                                        'SUPABASE_ANON_KEY': 'publishable'}), \
              mock.patch.object(public_auth, 'urlopen', return_value=BytesIO(
                  ('{"id":"' + USER_A + '"}').encode('ascii'))) as send:
-            self.assertEqual(public_auth.verified_user_id('access-token'), USER_A)
+            self.assertEqual(public_auth.verified_identity('access-token'), (USER_A, False))
             self.assertEqual(send.call_args.args[0].get_header('Authorization'), 'Bearer access-token')
+
+    def test_guest_identity_comes_from_supabase(self):
+        with mock.patch.dict(os.environ, {'SUPABASE_URL': 'https://example.supabase.co',
+                                         'SUPABASE_ANON_KEY': 'publishable'}), \
+             mock.patch.object(public_auth, 'urlopen', return_value=BytesIO(
+                 ('{"id":"' + GUEST + '","is_anonymous":true}').encode('ascii'))):
+            self.assertEqual(public_auth.verified_identity('access-token'), (GUEST, True))
 
     def test_bad_user_id_and_missing_configuration_fail_closed(self):
         with mock.patch.dict(os.environ, {'SUPABASE_URL': 'https://example.supabase.co',
                                        'SUPABASE_ANON_KEY': 'publishable'}), \
              mock.patch.object(public_auth, 'urlopen', return_value=BytesIO(b'{"id":"not-a-uuid"}')):
-            self.assertIsNone(public_auth.verified_user_id('access-token'))
+            self.assertIsNone(public_auth.verified_identity('access-token'))
         with mock.patch.dict(os.environ, {'SUPABASE_URL': '', 'SUPABASE_ANON_KEY': ''}):
-            self.assertIsNone(public_auth.verified_user_id('access-token'))
+            self.assertIsNone(public_auth.verified_identity('access-token'))
 
 
 class SupabaseHistoryTests(unittest.TestCase):
