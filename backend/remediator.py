@@ -201,7 +201,7 @@ return a complete, placeholder-free, fail-closed hardened_policy."""
     # Public API
     # ------------------------------------------------------------------
 
-    def batch_remediate(self, vulnerabilities: List[Dict], allow_ai=True) -> List[Dict]:
+    def batch_remediate(self, vulnerabilities: List[Dict], allow_ai=True, *, use_cache=True) -> List[Dict]:
         """Remediate a batch. At most `max_ai_calls_per_batch` uncached AI
         calls are made; findings that cannot be sent to AI are explicit."""
         results = []
@@ -210,7 +210,7 @@ return a complete, placeholder-free, fail-closed hardened_policy."""
         )
         try:
             for vuln in vulnerabilities:
-                cached = self._cache_get(vuln)
+                cached = self._cache_get(vuln) if use_cache else None
                 if cached is not None:
                     results.append(self._bind(cached, vuln))
                     continue
@@ -238,8 +238,8 @@ return a complete, placeholder-free, fail-closed hardened_policy."""
                 del self._call_context.remaining
         return results
 
-    def get_remediation(self, vulnerability: Dict, *, repair=True) -> Dict:
-        cached = self._cache_get(vulnerability)
+    def get_remediation(self, vulnerability: Dict, *, repair=True, use_cache=True) -> Dict:
+        cached = self._cache_get(vulnerability) if use_cache else None
         if cached is not None:
             return self._bind(cached, vulnerability)
         if self.client or (self.provider_client and self.provider_client.enabled):
@@ -249,7 +249,7 @@ return a complete, placeholder-free, fail-closed hardened_policy."""
                 vulnerability, 'AI provider is not configured.'
             )
         result = self._decorate_result(result, vulnerability)
-        if result.get('source') == 'ai':
+        if use_cache and result.get('source') == 'ai':
             self._cache_put(vulnerability, result)
         return result
 

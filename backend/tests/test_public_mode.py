@@ -1,5 +1,6 @@
 """Hosted auth and tenant boundaries."""
 
+import json
 import os
 import sys
 import tempfile
@@ -17,6 +18,10 @@ from io import BytesIO
 USER_A = 'aaaaaaaa-aaaa-4aaa-8aaa-aaaaaaaaaaaa'
 USER_B = 'bbbbbbbb-bbbb-4bbb-8bbb-bbbbbbbbbbbb'
 GUEST = 'cccccccc-cccc-4ccc-8ccc-cccccccccccc'
+GUEST_HEADERS = {'Authorization': 'Bearer guest'}
+UPLOAD = json.dumps({'ResourceName': 'GuestPolicy', 'Version': '2012-10-17', 'Statement': [
+    {'Effect': 'Allow', 'Action': 's3:*', 'Resource': '*'}
+]})
 
 
 class PublicModeTests(unittest.TestCase):
@@ -92,48 +97,80 @@ class PublicModeTests(unittest.TestCase):
                                    side_effect=OSError('offline')):
                 self.assertFalse(app_module._claim_public_ai())
 
-    def test_guest_can_only_access_sample_endpoints(self):
-        guest = {'Authorization': 'Bearer guest'}
-        for path in ('/api/history', '/api/history/1', '/api/analyze', '/api/remediate'):
-            self.assertEqual(self.client.post(path, headers=guest).status_code, 403)
-        self.assertEqual(self.client.get('/api/guest/demo', headers={'Authorization': 'Bearer a'}).status_code, 403)
-        self.assertEqual(self.client.get('/api/guest/demo').status_code, 401)
+    def test_guest_status_does_not_load_an_example_or_allow_history(self):
+        self.assertEqual(self.client.get('/api/history', headers=GUEST_HEADERS).status_code, 403)
+        self.assertEqual(self.client.get('/api/history/1', headers=GUEST_HEADERS).status_code, 403)
+        self.assertEqual(self.client.post('/api/remediate', headers=GUEST_HEADERS).status_code, 403)
+        self.assertEqual(self.client.get('/api/guest/status', headers={'Authorization': 'Bearer a'}).status_code, 403)
+        self.assertEqual(self.client.get('/api/guest/status').status_code, 401)
         with mock.patch.object(SupabaseAnalysisStore, 'guest_ai_allowance', return_value=5) as allowance:
-            response = self.client.get('/api/guest/demo', headers=guest)
-        self.assertEqual(response.status_code, 200)
-        self.assertEqual(response.json['ai_remaining'], 5)
-        self.assertEqual(response.json['summary']['source'], 'demo')
-        self.assertGreater(response.json['summary']['escalation_paths'], 0)
-        self.assertEqual(response.json['remediations'], [])
-        self.assertNotIn('history', response.json)
-        allowance.assert_called_once_with(False)
+            for path in ('/api/guest/status', '/api/guest/demo'):
+                response = self.client.get(path, headers=GUEST_HEADERS)
+                self.assertEqual(response.status_code, 200)
+                self.assertEqual(response.json, {'ai_remaining': 5})
+        self.assertEqual(allowance.call_args_list, [mock.call(False)] * 2)
 
-    def test_guest_only_spends_allowance_on_bundled_findings(self):
-        headers = {'Authorization': 'Bearer guest'}
-        demo = app_module._guest_demo_result()
-        finding = demo['vulnerabilities'][0]
+    def test_guest_scans_own_input_without_spending_ai_or_saving_history(self):
+        with mock.patch.object(SupabaseAnalysisStore, 'claim_scan_allowance',
+                               side_effect=[True] * 5 + [False]) as scans, \
+             mock.patch.object(SupabaseAnalysisStore, 'guest_ai_allowance', return_value=5) as ai, \
+             mock.patch.object(SupabaseAnalysisStore, 'save') as save, \
+             mock.patch.object(app_module.ai_detector, 'detect') as detect_ai:
+            for _ in range(5):
+                response = self.client.post('/api/analyze', headers=GUEST_HEADERS, json={
+                    'iam_config': UPLOAD, 'source': 'demo', 'source_name': 'my-policy.json'
+                })
+                self.assertEqual(response.status_code, 200)
+                self.assertEqual(response.json['summary']['source'], 'upload')
+                self.assertEqual(response.json['summary']['source_name'], 'my-policy.json')
+                self.assertEqual({v['resource_name'] for v in response.json['vulnerabilities']}, {'GuestPolicy'})
+                self.assertEqual(response.json['ai_remaining'], 5)
+                self.assertIsNone(response.json['risk_brief'])
+                self.assertNotIn('history', response.json)
+            sixth = self.client.post('/api/analyze', headers=GUEST_HEADERS, json={'iam_config': UPLOAD})
+            self.assertEqual(sixth.status_code, 429)
+            self.assertEqual(scans.call_args_list, [mock.call(guest=True)] * 6)
+            self.assertEqual(ai.call_args_list, [mock.call(False)] * 5)
+            save.assert_not_called()
+            detect_ai.assert_not_called()
+
+    def test_guest_empty_input_does_not_return_findings(self):
+        with mock.patch.object(SupabaseAnalysisStore, 'claim_scan_allowance', return_value=True), \
+             mock.patch.object(SupabaseAnalysisStore, 'guest_ai_allowance', return_value=5):
+            blank = self.client.post('/api/analyze', headers=GUEST_HEADERS, json={'iam_config': ''})
+            quiet = self.client.post('/api/analyze', headers=GUEST_HEADERS, json={
+                'iam_config': {'Version': '2012-10-17', 'Statement': []}
+            })
+        self.assertEqual(blank.status_code, 400)
+        self.assertNotIn('vulnerabilities', blank.json)
+        self.assertEqual(quiet.status_code, 200)
+        self.assertEqual(quiet.json['vulnerabilities'], [])
+
+    def test_guest_ai_uses_findings_from_submitted_input_and_stops_after_five(self):
+        iam_data = app_module.iam_ingest.config_to_iamdata(UPLOAD, 'auto')
+        _, findings = app_module._detect_findings(iam_data, 'upload', allow_ai=False)
+        finding = findings[0]
+        body = {'iam_config': UPLOAD, 'finding_id': finding['id'],
+                'finding': {'title': 'Client-controlled title'}}
         with mock.patch.object(SupabaseAnalysisStore, 'guest_ai_allowance', side_effect=[4, 3, 2, 1, 0, -2]) as allowance, \
              mock.patch.object(app_module.remediator, 'get_remediation', return_value={'source': 'ai'}) as remediate:
-            invalid = self.client.post('/api/guest/remediate', headers=headers, json={'finding_id': 'invalid'})
+            invalid = self.client.post('/api/guest/remediate', headers=GUEST_HEADERS, json={'finding_id': 'invalid'})
             self.assertEqual(invalid.status_code, 400)
             allowance.assert_not_called()
             for remaining in range(4, -1, -1):
-                response = self.client.post('/api/guest/remediate', headers=headers, json={
-                    'finding_id': finding['id'], 'finding': {'title': 'Client-controlled title'}
-                })
+                response = self.client.post('/api/guest/remediate', headers=GUEST_HEADERS, json=body)
                 self.assertEqual(response.status_code, 200)
                 self.assertEqual(response.json['ai_remaining'], remaining)
-            spent = self.client.post('/api/guest/remediate', headers=headers, json={'finding_id': finding['id']})
+            spent = self.client.post('/api/guest/remediate', headers=GUEST_HEADERS, json=body)
             self.assertEqual(spent.status_code, 429)
             self.assertEqual(spent.json['ai_remaining'], 0)
-            self.assertEqual(remediate.call_args_list, [mock.call(finding, repair=False)] * 5)
+            self.assertEqual(remediate.call_args_list, [mock.call(finding, repair=False, use_cache=False)] * 5)
 
     def test_guest_ai_fails_closed_when_supabase_is_unavailable(self):
-        finding = app_module._guest_demo_result()['vulnerabilities'][0]
         with mock.patch.object(SupabaseAnalysisStore, 'guest_ai_allowance', side_effect=OSError), \
              mock.patch.object(app_module.remediator, 'get_remediation') as remediate:
-            response = self.client.post('/api/guest/remediate', headers={'Authorization': 'Bearer guest'},
-                                       json={'finding_id': finding['id']})
+            response = self.client.post('/api/guest/remediate', headers=GUEST_HEADERS,
+                                       json={'iam_config': UPLOAD, 'finding_id': 'VULN-0001'})
             self.assertEqual(response.status_code, 503)
             remediate.assert_not_called()
 
